@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""Draws every card of the profile and writes README.md. Needs fontTools.
+
+    python3 source/build.py
+"""
+import math
+import re
+from pathlib import Path
+
+from fontTools.pens.svgPathPen import SVGPathPen
+from fontTools.ttLib import TTFont
+from fontTools.varLib.instancer import instantiateVariableFont
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "assets"
+FONTS = ROOT / "source" / "fonts"
+W = 1200
+
+PAPER, PAPER_HI, PAPER_LO = "#E4C97F", "#F2DEA0", "#C9A657"
+INK = "#1D1B2E"
+RED, RED_LO = "#A8321F", "#74210F"
+TEAL, TEAL_HI, TEAL_LO = "#12837D", "#2BA89C", "#0B5754"
+STEEL, HUD = "#B9C2C8", "#FCEE0A"
+
+
+# ---------- type: every word becomes paths, so no font has to load ----------
+def load(name, weight=None):
+    f = TTFont(FONTS / name)
+    if weight:
+        f = instantiateVariableFont(f, {"wght": weight})
+    return f.getGlyphSet(), f.getBestCmap(), f["head"].unitsPerEm
+
+
+FACE = {"display": load("display.ttf"), "body": load("body.ttf", 450), "bold": load("body.ttf", 750)}
+
+
+class Card:
+    def __init__(self, h):
+        self.h, self.body, self.glyphs, self.defs = h, [], {}, []
+
+    def add(self, *parts):
+        self.body.extend(parts)
+
+    def width(self, s, face, size, track=0):
+        gs, cmap, upm = FACE[face]
+        return sum(gs[cmap[ord(c)]].width * size / upm + track for c in s) - track
+
+    def text(self, x, y, s, face="body", size=34, fill=INK, anchor="start", track=0, maxw=None):
+        gs, cmap, upm = FACE[face]
+        w = self.width(s, face, size, track)
+        if maxw and w > maxw:
+            size, track = size * maxw / w, track * maxw / w
+            w = maxw
+        x -= {"start": 0, "middle": w / 2, "end": w}[anchor]
+        k, uses = size / upm, []
+        for c in s:
+            name = cmap[ord(c)]
+            if c != " ":
+                key = f"{face}{ord(c)}"
+                if key not in self.glyphs:
+                    pen = SVGPathPen(gs)
+                    gs[name].draw(pen)
+                    self.glyphs[key] = pen.getCommands()
+                uses.append(f'<use href="#{key}" transform="translate({x:.1f} {y:.1f}) scale({k:.4f} {-k:.4f})"/>')
+            x += gs[name].width * k + track
+        self.add(f'<g fill="{fill}">{"".join(uses)}</g>')
+
+    def save(self, name, label):
+        defs = "".join(f'<path id="{k}" d="{d}"/>' for k, d in self.glyphs.items())
+        grain = ('<filter id="grain" x="0" y="0" width="100%" height="100%">'
+                 '<feTurbulence type="fractalNoise" baseFrequency=".8" numOctaves="3" seed="7" stitchTiles="stitch"/>'
+                 '<feColorMatrix values="0 0 0 0 .35  0 0 0 0 .22  0 0 0 0 .05  0 0 0 .6 -.18"/></filter>')
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {self.h}" width="{W}" height="{self.h}" '
+               f'role="img" aria-label="{label}"><title>{label}</title>'
+               f'<defs>{grain}{"".join(self.defs)}{defs}</defs>'
+               f'<rect width="{W}" height="{self.h}" fill="{PAPER}"/>'
+               f'<rect width="{W}" height="{self.h}" filter="url(#grain)"/>'
+               f'<rect x="14" y="14" width="{W - 28}" height="{self.h - 28}" fill="none" stroke="{INK}" stroke-width="5"/>'
+               f'<rect x="25" y="25" width="{W - 50}" height="{self.h - 50}" fill="none" stroke="{INK}" stroke-width="1.5"/>'
+               f'{"".join(self.body)}</svg>\n')
+        (OUT / name).write_text(svg)
+
+
+# ---------- isometric solids ----------
+class Iso:
+    def __init__(self, ox, oy, s):
+        self.ox, self.oy, self.s = ox, oy, s
+
+    def p(self, x, y, z=0):
+        return (self.ox + (x - y) * .866 * self.s, self.oy + (x + y) * .5 * self.s - z * self.s)
+
+    def poly(self, pts, fill, sw=1.6, stroke=INK):
+        d = " ".join(f"{a:.1f},{b:.1f}" for a, b in (self.p(*q) for q in pts))
+        return f'<polygon points="{d}" fill="{fill}" stroke="{stroke}" stroke-width="{sw}" stroke-linejoin="round"/>'
+
+    def line(self, a, b, sw=1.4, stroke=INK):
+        (x1, y1), (x2, y2) = self.p(*a), self.p(*b)
+        return f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round"/>'
+
+    def dot(self, q, r, fill=INK):
+        x, y = self.p(*q)
+        return f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r:.1f}" fill="{fill}"/>'
+
+    def box(self, x, y, z, w, d, h, top, left, right):
+        """left is the face at y+d, right is the face at x+w."""
+        a, b = x + w, y + d
+        return (self.poly([(x, b, z), (a, b, z), (a, b, z + h), (x, b, z + h)], left)
+                + self.poly([(a, y, z), (a, b, z), (a, b, z + h), (a, y, z + h)], right)
+                + self.poly([(x, y, z + h), (a, y, z + h), (a, b, z + h), (x, b, z + h)], top))
+
+    def disc(self, cx, cy, z, r, h, top, side, teeth=0):
+        def ring(zz):
+            n = teeth * 4 if teeth else 40
+            out = []
+            for i in range(n):
+                t = math.tau * i / n
+                rr = r if not teeth or i % 4 < 2 else r * .8
+                out.append((cx + rr * math.cos(t), cy + rr * math.sin(t), zz))
+            return out
+        lo, hi = ring(z), ring(z + h)
+        n = len(lo)
+        # walls, far to near
+        order = sorted(range(n), key=lambda i: lo[i][0] + lo[i][1])
+        walls = "".join(self.poly([lo[i], lo[(i + 1) % n], hi[(i + 1) % n], hi[i]], side, .9) for i in order)
+        return walls + self.poly(hi, top)
+
+
+GOLD = (PAPER_HI, PAPER_LO, "#9E7D35")
+SEA = (TEAL_HI, TEAL, TEAL_LO)
+BRICK = ("#C8492F", RED, RED_LO)
+DARK = ("#4A4764", "#2E2B44", INK)
+METAL = ("#DDE3E6", STEEL, "#7D8A93")
+
+
+# ---------- the four stations, each built around a local origin ----------
+def cabinet(iso, x, y, k):
+    """Data: a card catalogue with one drawer pulled out."""
+    o = []
+    for lx, ly in ((0, 0), (2.7, 0), (0, 1.7), (2.7, 1.7)):
+        o.append(iso.box(x + lx * k, y + ly * k, 0, .3 * k, .3 * k, .5 * k, *DARK))
+    o.append(iso.box(x, y, .5 * k, 3 * k, 2 * k, 2.8 * k, *GOLD))
+    o.append(iso.box(x - .12 * k, y - .12 * k, 3.3 * k, 3.24 * k, 2.24 * k, .28 * k, *DARK))
+    front = y + 2 * k
+    for row in range(3):
+        for col in range(3):
+            u, z = x + (.18 + col * .93) * k, (.68 + row * .86) * k
+            if (row, col) == (1, 1):
+                o.append(iso.poly([(u, front, z), (u + .8 * k, front, z), (u + .8 * k, front, z + .7 * k), (u, front, z + .7 * k)], INK))
+                continue
+            o.append(iso.poly([(u, front, z), (u + .8 * k, front, z), (u + .8 * k, front, z + .7 * k), (u, front, z + .7 * k)], PAPER_HI, 1.2))
+            o.append(iso.line((u + .22 * k, front, z + .47 * k), (u + .58 * k, front, z + .47 * k), 2.4, RED))
+            o.append(iso.dot((u + .4 * k, front, z + .22 * k), 1.6 * k))
+    u, z = x + 1.11 * k, 1.54 * k
+    o.append(iso.box(u, front, z, .8 * k, 1.1 * k, .45 * k, *GOLD))
+    for i in range(5):
+        o.append(iso.box(u + .1 * k, front + (.12 + i * .18) * k, z + .45 * k, .6 * k, .06 * k, (.24 + .08 * (i % 2)) * k, *SEA))
+    o.append(iso.box(u - .02 * k, front + 1.1 * k, z - .05 * k, .84 * k, .12 * k, .72 * k, *GOLD))
+    o.append(iso.dot((u + .4 * k, front + 1.22 * k, z + .3 * k), 2.2 * k))
+    return "".join(o)
+
+
+def engine(iso, x, y, k):
+    """Core: a gear bench with meshed wheels and two levers."""
+    o = [iso.box(x, y, 0, 3.4 * k, 2.6 * k, .9 * k, *DARK),
+         iso.box(x + .15 * k, y + .15 * k, .9 * k, 3.1 * k, 2.3 * k, .18 * k, *METAL)]
+    for cx, cy, r, c in ((1.1, .95, .82, BRICK), (2.3, 1.55, .66, SEA)):
+        px, py = x + cx * k, y + cy * k
+        o.append(iso.disc(px, py, 1.08 * k, r * k, .34 * k, c[0], c[1], 10))
+        o.append(iso.disc(px, py, 1.42 * k, .2 * k, .34 * k, METAL[0], METAL[2]))
+        o.append(iso.dot((px, py, 1.76 * k), 1.8 * k))
+    for i, lean in enumerate((-.35, .3)):
+        px = x + (2.55 + i * .42) * k
+        o.append(iso.line((px, y + .55 * k, 1.08 * k), (px + lean * k, y + .55 * k, 2.35 * k), 4 * k))
+        o.append(iso.dot((px + lean * k, y + .55 * k, 2.35 * k), 4.2 * k, RED))
+    for i in range(5):
+        o.append(iso.dot((x + (.45 + i * .6) * k, y + 2.6 * k, .45 * k), 2.6 * k, HUD if i == 1 else PAPER))
+    return "".join(o)
+
+
+def screen(iso, x, y, k):
+    """Interface: a framed screen on two posts."""
+    o = [iso.box(x, y, 0, 3.6 * k, 1.4 * k, .3 * k, *DARK)]
+    for px in (.45, 2.85):
+        o.append(iso.box(x + px * k, y + .55 * k, .3 * k, .3 * k, .3 * k, 1.1 * k, *METAL))
+    o.append(iso.box(x, y + .5 * k, 1.4 * k, 3.6 * k, .4 * k, 2.7 * k, *GOLD))
+    f = y + .9 * k
+
+    def pane(u, z, w, h, fill):
+        return iso.poly([(x + u * k, f, z * k), (x + (u + w) * k, f, z * k),
+                         (x + (u + w) * k, f, (z + h) * k), (x + u * k, f, (z + h) * k)], fill, 1.2)
+
+    o += [pane(.22, 1.62, 3.16, 2.26, PAPER_HI), pane(.36, 3.45, 2.88, .3, INK),
+          pane(.36, 1.76, .72, 1.55, TEAL), pane(1.22, 2.5, 2.02, .81, RED),
+          pane(1.22, 1.76, .95, .6, TEAL_HI), pane(2.29, 1.76, .95, .6, TEAL_HI)]
+    for i in range(3):
+        o.append(iso.dot((x + (.55 + i * .2) * k, f, 3.6 * k), 1.6 * k, PAPER))
+    for i in range(4):
+        o.append(iso.line((x + .5 * k, f, (3.05 - i * .32) * k), (x + .94 * k, f, (3.05 - i * .32) * k), 2, PAPER))
+    for px, pz in ((.1, 1.5), (3.5, 1.5), (.1, 4.0), (3.5, 4.0)):
+        o.append(iso.dot((x + px * k, f, pz * k), 1.5 * k))
+    return "".join(o)
+
+
+def mast(iso, x, y, k, still=False):
+    """Reach: a signal mast with a pennant."""
+    o = [iso.box(x, y, 0, 2 * k, 2 * k, .35 * k, *DARK),
+         iso.box(x + .4 * k, y + .4 * k, .35 * k, 1.2 * k, 1.2 * k, .35 * k, *METAL)]
+    cx, cy = x + k, y + k
+    o.append(iso.box(cx - .13 * k, cy - .13 * k, .7 * k, .26 * k, .26 * k, 4.6 * k, *GOLD))
+    for z, half in ((3.6, 1.15), (4.3, .85)):
+        o.append(iso.box(cx - half * k, cy - .07 * k, z * k, 2 * half * k, .14 * k, .14 * k, *DARK))
+        for s in (-1, 1):
+            o.append(iso.disc(cx + s * (half - .12) * k, cy, (z + .14) * k, .11 * k, .25 * k, TEAL_HI, TEAL))
+    for sx, sy in ((0, 2), (2, 0), (2, 2)):
+        o.append(iso.line((cx, cy, 3.6 * k), (x + sx * k, y + sy * k, .35 * k), 1))
+    px, py = iso.p(cx, cy, 5.95 * k)
+    u = iso.s * k
+    a = f"M{px:.1f} {py:.1f} q{.8 * u:.1f} {-.15 * u:.1f} {1.9 * u:.1f} {.42 * u:.1f} q{-1 * u:.1f} {.05 * u:.1f} {-1.9 * u:.1f} {.58 * u:.1f} z"
+    b = f"M{px:.1f} {py:.1f} q{.8 * u:.1f} {.22 * u:.1f} {1.9 * u:.1f} {.22 * u:.1f} q{-1 * u:.1f} {.32 * u:.1f} {-1.9 * u:.1f} {.78 * u:.1f} z"
+    wave = "" if still else f'<animate attributeName="d" values="{a};{b};{a}" dur="2.6s" repeatCount="indefinite"/>'
+    o.append(iso.line((cx, cy, 5.3 * k), (cx, cy, 6 * k), 3))
+    o.append(f'<path d="{a}" fill="{RED}" stroke="{INK}" stroke-width="1.6" stroke-linejoin="round">{wave}</path>')
+    o.append(iso.dot((cx, cy, 6 * k), 3 * k, STEEL))
+    return "".join(o)
+
+
+STATIONS = [cabinet, engine, screen, mast]
+
+
+# ---------- the golden spiral ----------
+def spiral(radii=(1, 1, 2, 3, 5, 8, 13, 21)):
+    """quarter arcs: (centre x, centre y, radius, start angle)"""
+    arcs, px, py, a = [], 0.0, 0.0, 0.0
+    for r in radii:
+        cx, cy = px - r * math.sin(a), py + r * math.cos(a)
+        t0 = a - math.pi / 2
+        arcs.append((cx, cy, r, t0))
+        a += math.pi / 2
+        px, py = cx + r * math.cos(a - math.pi / 2), cy + r * math.sin(a - math.pi / 2)
+    return arcs
+
+
+def arc_points(arc, n=24):
+    cx, cy, r, t0 = arc
+    return [(cx + r * math.cos(t0 + math.pi / 2 * i / n), cy + r * math.sin(t0 + math.pi / 2 * i / n)) for i in range(n + 1)]
+
+
+def path_of(pts):
+    return "M" + " L".join(f"{x:.1f} {y:.1f}" for x, y in pts)
+
+
+def ball(card, r, path=None, dur=11, at=None):
+    """A grooved steel ball. It rolls along `path`, or sits at `at`."""
+    card.defs.append('<radialGradient id="steel" cx=".35" cy=".3" r=".8"><stop offset="0" stop-color="#fff"/>'
+                     f'<stop offset=".35" stop-color="{STEEL}"/><stop offset="1" stop-color="#3D4852"/></radialGradient>')
+    grooves = (f'<g fill="none" stroke="{INK}" stroke-width="{r * .09:.1f}" opacity=".75">'
+               f'<path d="M{-r * .9} {-r * .4} Q0 {r * .15} {r * .9} {-r * .4}"/>'
+               f'<path d="M{-r * .9} {r * .4} Q0 {-r * .15} {r * .9} {r * .4}"/>'
+               f'<path d="M0 {-r} Q{r * .55} 0 0 {r}"/></g>')
+    spin = '' if not path else '<animateTransform attributeName="transform" type="rotate" from="0" to="360" dur="1.1s" repeatCount="indefinite"/>'
+    inner = (f'<circle r="{r}" fill="url(#steel)" stroke="{INK}" stroke-width="2"/><g>{grooves}{spin}</g>'
+             f'<circle cx="{-r * .35}" cy="{-r * .4}" r="{r * .17}" fill="#fff" opacity=".85"/>')
+    if path:
+        return (f'<g><animateMotion dur="{dur}s" repeatCount="indefinite" path="{path}" keyPoints="0;1;1" '
+                f'keyTimes="0;.85;1" calcMode="linear"/>{inner}</g>')
+    return f'<g transform="translate({at[0]:.1f} {at[1]:.1f})">{inner}</g>'
+
+
+# ---------- cards ----------
+def cover():
+    c = Card(620)
+    # golden spiral construction, right side
+    arcs = spiral()
+    pts = [p for a in arcs for p in arc_points(a)]
+    x0, x1 = min(p[0] for p in pts), max(p[0] for p in pts)
+    y0, y1 = min(p[1] for p in pts), max(p[1] for p in pts)
+    k = 15.2
+    ox, oy = 1150 - (x1 - x0) * k, 62
+    T = lambda x, y: (ox + (x - x0) * k, oy + (y - y0) * k)
+    for i, (cx, cy, r, t0) in enumerate(arcs[2:], 2):
+        ex = [(cx, cy), (cx + r * math.cos(t0), cy + r * math.sin(t0)), (cx + r * math.cos(t0 + math.pi / 2), cy + r * math.sin(t0 + math.pi / 2))]
+        xs, ys = [T(*p)[0] for p in ex], [T(*p)[1] for p in ex]
+        fill = TEAL if i == 7 else RED if i == 5 else "none"
+        c.add(f'<rect x="{min(xs):.1f}" y="{min(ys):.1f}" width="{r * k:.1f}" height="{r * k:.1f}" fill="{fill}" stroke="{INK}" stroke-width="1.5"/>')
+    d = path_of([T(*p) for p in pts])
+    c.add(f'<path d="{d}" fill="none" stroke="{INK}" stroke-width="13" stroke-linecap="round"/>',
+          f'<path d="{d}" fill="none" stroke="{PAPER_HI}" stroke-width="6" stroke-linecap="round"/>')
+    c.add(ball(c, 25, path=d, dur=9))
+    c.text(64, 196, "RAFAEL", "display", 112, INK, maxw=520)
+    c.text(64, 310, "VILLA", "display", 112, RED, maxw=520)
+    c.add(f'<rect x="64" y="342" width="500" height="10" fill="{INK}"/><rect x="64" y="358" width="500" height="3" fill="{INK}"/>')
+    c.text(64, 416, "Full-stack developer", "bold", 40)
+    c.text(64, 464, "Co-founder at BajaSource", "body", 34)
+    c.text(64, 556, "Nothing ships in a straight line.", "bold", 36, TEAL_LO, maxw=530)
+    c.save("cover.svg", "Rafael Villa, full-stack developer and co-founder at BajaSource. Nothing ships in a straight line.")
+
+
+def route(still=False):
+    c = Card(900)
+    c.text(64, 112, "The route", "display", 62)
+    c.text(1136, 108, "Four stages, one road", "body", 34, anchor="end")
+    half, r0, grow, end = 16.6, 4.8, 1.12, 9.5
+    iso = Iso(600, 132, 19.3)
+    mid = half
+
+    def polar(phi, r):
+        return (mid + r * math.cos(phi + 2.2), mid + r * math.sin(phi + 2.2))
+
+    side = 2 * half
+    for lx, ly in ((0, side - 1.4), (side - 1.4, 0), (side - 1.4, side - 1.4)):
+        c.add(iso.box(lx, ly, -3, 1.4, 1.4, 1.8, *DARK))
+    c.add(iso.box(0, 0, -1.2, side, side, 1.2, PAPER_LO, "#8A5A2B", "#66401D"))
+    c.add(iso.box(.6, .6, 0, side - 1.2, side - 1.2, .12, PAPER_HI, PAPER_LO, "#9E7D35"))
+    for i in range(1, int(side)):
+        c.add(iso.line((i, side, -.25), (i, side, -.6 if i % 5 else -.9), 1.4, PAPER_HI))
+        c.add(iso.line((side, i, -.25), (side, i, -.6 if i % 5 else -.9), 1.4, PAPER_LO))
+    for x, y in ((.3, .3), (side - .3, .3), (.3, side - .3), (side - .3, side - .3)):
+        c.add(iso.dot((x, y, .02), 3.6))
+    for i in range(3, int(side), 3):
+        c.add(iso.line((i, .9, .13), (i, side - .9, .13), .8, PAPER_LO))
+        c.add(iso.line((.9, i, .13), (side - .9, i, .13), .8, PAPER_LO))
+    track = [iso.p(*polar(end * i / 260, r0 + grow * end * i / 260), .14) for i in range(261)]
+    d = path_of(track)
+    c.add(f'<path d="{d}" fill="none" stroke="{INK}" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>',
+          f'<path d="{d}" fill="none" stroke="{TEAL}" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>',
+          f'<path d="{d}" fill="none" stroke="{PAPER_HI}" stroke-width="2.5" stroke-dasharray="4 11"/>')
+    spots = [(mid, mid), polar(.55, r0 + grow * .55 + 3.6), polar(3.3, r0 + grow * 3.3 + 3.6), polar(4.5, r0 + grow * 4.5 + 3.8)]
+    boxes = [(3, 2.2, 1.35), (3.4, 2.6, 1.3), (3.6, 1.4, 1.3), (2, 2, 1.15)]
+    placed = []
+    for n, ((x, y), (w, depth, k)) in enumerate(zip(spots, boxes)):
+        sx, sy = x - w * k / 2, y - depth * k / 2
+        placed.append((x + y, n, sx, sy, k, w, depth))
+    for _, n, sx, sy, k, *_ in sorted(placed):
+        fn = STATIONS[n]
+        c.add(fn(iso, sx, sy, k, still) if fn is mast else fn(iso, sx, sy, k))
+    for _, n, sx, sy, k, w, depth in placed:
+        px, py = iso.p(sx + w * k, sy + depth * k, 0)
+        px -= (w - depth) * k * .43 * iso.s
+        name = ("1  Data", "2  Core", "3  Interface", "4  Reach")[n]
+        wide = c.width(name, "bold", 32) + 30
+        c.add(f'<rect x="{px - wide / 2:.1f}" y="{py + 6:.1f}" width="{wide:.1f}" height="46" fill="{INK}"/>')
+        c.text(px, py + 40, name, "bold", 32, PAPER_HI, anchor="middle")
+    c.add(ball(c, 17, at=track[-1]) if still else ball(c, 17, path=d, dur=13))
+    c.save("route-still.svg" if still else "route.svg",
+           "A survey table with a spiral road. A steel ball rolls past four stations: data, core, interface and reach.")
+
+
+def centred(svg, cx, cy, maxw, maxh):
+    """Move a drawing so its bounding box sits at cx, cy, shrinking it if needed."""
+    pts = [tuple(map(float, p.split(","))) for m in re.findall(r'points="([^"]+)"', svg) for p in m.split()]
+    pts += [(float(x), float(y)) for x, y in re.findall(r' x[12]="([-\d.]+)" y[12]="([-\d.]+)"', svg)]
+    pts += [(float(x), float(y)) for x, y in re.findall(r' cx="([-\d.]+)" cy="([-\d.]+)"', svg)]
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    k = min(1, maxw / (max(xs) - min(xs)), maxh / (max(ys) - min(ys)))
+    return (f'<g transform="translate({cx} {cy}) scale({k:.3f}) translate({-(min(xs) + max(xs)) / 2:.1f} '
+            f'{-(min(ys) + max(ys)) / 2:.1f})">{svg}</g>')
+
+
+STAGES = [
+    ("Data", ["Schemas and multi-tenant models that", "keep every client's records apart."], "", SEA, cabinet, 1.0),
+    ("Core", ["Backends and APIs: the rules, the", "permissions, the parts that cannot lie."], "Rides with NestJS", BRICK, engine, 1.0),
+    ("Interface", ["Frontends and design, built around", "the people who actually touch them."], "Rides with Next.js and Astro", DARK, screen, .95),
+    ("Reach", ["SEO and e-commerce. Getting found,", "then getting bought."], "Rides with Astro and Payload", SEA, mast, .66),
+]
+
+
+def stage(n, still=False):
+    name, lines, gear, colour, draw, k = STAGES[n]
+    c = Card(320)
+    c.add(f'<rect x="25" y="25" width="150" height="270" fill="{colour[1]}" stroke="{INK}" stroke-width="3"/>')
+    c.text(100, 192, str(n + 1), "display", 110, PAPER_HI, anchor="middle")
+    c.text(100, 254, "stage", "bold", 30, PAPER_HI, anchor="middle")
+    c.text(212, 106, name, "display", 62)
+    for i, s in enumerate(lines):
+        c.text(214, 168 + i * 46, s, "body", 34, maxw=690)
+    if gear:
+        c.text(214, 272, gear, "bold", 30, TEAL_LO)
+    if n == 1:
+        # one nod to Night City: a HUD tag clipped to the engine
+        c.add(f'<path d="M560 58 H806 L826 78 V112 H560 Z" fill="{HUD}" stroke="{INK}" stroke-width="3"/>')
+        c.text(576, 96, "SYS // ONLINE", "bold", 28)
+    iso = Iso(0, 0, 44)
+    art = draw(iso, 0, 0, k, still) if draw is mast else draw(iso, 0, 0, k)
+    c.add(centred(art, 1030, 160, 270, 244))
+    c.save(f"stage-{n + 1}{'-still' if still else ''}.svg", f"Stage {n + 1}, {name}. {' '.join(lines)} {gear}".strip())
+
+
+def finish():
+    c = Card(360)
+    # chequered finish band
+    for i in range(20):
+        for j in range(2):
+            c.add(f'<rect x="{25 + i * 57.5}" y="{25 + j * 22}" width="57.5" height="22" fill="{INK if (i + j) % 2 else PAPER_HI}"/>')
+    c.add(f'<rect x="25" y="69" width="1150" height="3" fill="{INK}"/>')
+    c.text(64, 172, "Finish line", "display", 66)
+    c.text(64, 232, "Most of the work is walled off.", "body", 34)
+    c.text(64, 310, "bajasource.com", "bold", 44, RED)
+    # a very large, very plain sword, planted in the ground
+    c.add(f'<g transform="translate(1010 196) rotate(9)" stroke="{INK}" stroke-width="3" stroke-linejoin="round">'
+          f'<path d="M-30 -74 H30 L27 108 L0 134 L-27 108 Z" fill="#59606B"/>'
+          f'<path d="M0 -74 H30 L27 108 L0 134 Z" fill="#414752"/>'
+          f'<path d="M-16 -70 L-14 92 M13 -66 L15 30" stroke="#8B949E" stroke-width="2" fill="none"/>'
+          f'<path d="M-30 6 L-19 12 L-30 22 M30 48 L22 54 L30 60" fill="{PAPER}" />'
+          f'<rect x="-46" y="-86" width="92" height="14" fill="#2E2B44"/>'
+          f'<rect x="-9" y="-122" width="18" height="36" fill="{RED_LO}"/>'
+          f'<path d="M-9 -114 L9 -105 M-9 -102 L9 -93" stroke="{PAPER_LO}" fill="none"/>'
+          f'<circle cy="-128" r="9" fill="#2E2B44"/></g>')
+    c.add(f'<path d="M905 322 q40 -16 78 -12 l14 -13 10 17 q48 -2 108 12 Z" fill="#8A5A2B" stroke="{INK}" stroke-width="3" stroke-linejoin="round"/>')
+    c.save("finish.svg", "Finish line. Most of the work is walled off. bajasource.com")
+
+
+RAW = "./assets"
+
+
+def film(name, alt, href=None):
+    tag = (f'<picture><source media="(prefers-reduced-motion: reduce)" srcset="{RAW}/{name}-still.svg">'
+           f'<img src="{RAW}/{name}.svg" width="100%" align="top" alt="{alt}"></picture>')
+    return f'<a href="{href}">{tag}</a>' if href else tag
+
+
+def img(name, alt, href=None):
+    tag = f'<img src="{RAW}/{name}.svg" width="100%" align="top" alt="{alt}">'
+    return f'<a href="{href}">{tag}</a>' if href else tag
+
+
+def main():
+    OUT.mkdir(exist_ok=True)
+    cover()
+    route()
+    route(still=True)
+    for i in range(4):
+        stage(i)
+    stage(3, still=True)
+    finish()
+    # the cover moves too: its still copy has the ball parked
+    s = (OUT / "cover.svg").read_text()
+    s = re.sub(r"<animate(Motion|Transform)[^>]*/>", "", s)
+    (OUT / "cover-still.svg").write_text(s)
+
+    parts = [film("cover", "Rafael Villa, full-stack developer and co-founder at BajaSource. Nothing ships in a straight line."),
+             film("route", "A golden spiral road with four stations: data, core, interface and reach.")]
+    for i, (name, lines, gear, *_) in enumerate(STAGES):
+        alt = f"Stage {i + 1}, {name}. {' '.join(lines)} {gear}".strip()
+        parts.append(film(f"stage-{i + 1}", alt) if i == 3 else img(f"stage-{i + 1}", alt))
+    parts.append(img("finish", "Finish line. Most of the work is walled off. bajasource.com", "https://bajasource.com"))
+    (ROOT / "README.md").write_text("<!-- Written by source/build.py -->\n\n<p>\n" + "".join(parts) + "\n</p>\n")
+
+
+if __name__ == "__main__":
+    main()
