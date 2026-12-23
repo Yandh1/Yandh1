@@ -493,7 +493,7 @@ def route():
     c.add(f'<path d="{d}" fill="none" stroke="{INK}" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>',
           f'<path d="{d}" fill="none" stroke="{TEAL}" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>',
           f'<path d="{d}" fill="none" stroke="{PAPER_HI}" stroke-width="2.5" stroke-dasharray="4 11"/>')
-    spots = [(mid, mid), polar(.55, r0 + grow * .55 + 3.6), polar(3.3, r0 + grow * 3.3 + 3.6), polar(4.75, r0 + grow * 4.75 + 3.8)]
+    spots = [(mid, mid), polar(.55, r0 + grow * .55 + 3.6), polar(3.0, r0 + grow * 3.0 + 3.7), polar(4.5, r0 + grow * 4.5 + 3.8)]
     boxes = [(3, 2.2, 1.35), (3.4, 2.6, 1.3), (3.6, 1.4, 1.3), (2, 2, 1.15)]
     placed = []
     for n, ((x, y), (w, depth, k)) in enumerate(zip(spots, boxes)):
