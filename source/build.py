@@ -36,7 +36,7 @@ FACE = {"display": load("display.ttf"), "body": load("body.ttf", 450), "bold": l
 
 class Card:
     def __init__(self, h):
-        self.h, self.body, self.glyphs, self.defs = h, [], {}, []
+        self.h, self.body, self.glyphs, self.defs, self.park = h, [], {}, [], None
 
     def add(self, *parts):
         self.body.extend(parts)
@@ -79,6 +79,11 @@ class Card:
                f'<rect x="25" y="25" width="{W - 50}" height="{self.h - 50}" fill="none" stroke="{INK}" stroke-width="1.5"/>'
                f'{"".join(self.body)}</svg>\n')
         (OUT / name).write_text(svg)
+        if "<animate" in svg:
+            if self.park:
+                svg = re.sub(r"<g><animateMotion[^>]*/>", f'<g transform="translate({self.park[0]:.1f} {self.park[1]:.1f})">', svg)
+            svg = re.sub(r"<animate\w*\b[^>]*/>", "", svg)
+            (OUT / name.replace(".svg", "-still.svg")).write_text(svg)
 
 
 # ---------- isometric solids ----------
@@ -108,12 +113,12 @@ class Iso:
                 + self.poly([(a, y, z), (a, b, z), (a, b, z + h), (a, y, z + h)], right)
                 + self.poly([(x, y, z + h), (a, y, z + h), (a, b, z + h), (x, b, z + h)], top))
 
-    def disc(self, cx, cy, z, r, h, top, side, teeth=0):
+    def disc(self, cx, cy, z, r, h, top, side, teeth=0, turn=0):
         def ring(zz):
             n = teeth * 4 if teeth else 40
             out = []
             for i in range(n):
-                t = math.tau * i / n
+                t = math.tau * i / n + turn
                 rr = r if not teeth or i % 4 < 2 else r * .8
                 out.append((cx + rr * math.cos(t), cy + rr * math.sin(t), zz))
             return out
@@ -132,95 +137,258 @@ DARK = ("#4A4764", "#2E2B44", INK)
 METAL = ("#DDE3E6", STEEL, "#7D8A93")
 
 
+# ---------- motion: redraw a part at many moments, animate whatever changed ----------
+def morph(render, n, dur, discrete=False):
+    frames = [re.findall(r"<(\w+)([^<>]*)/>", render(i / n)) for i in range(n)]
+    out = []
+    for j, (tag, raw) in enumerate(frames[0]):
+        base = re.findall(r'([\w-]+)="([^"]*)"', raw)
+        others = [dict(re.findall(r'([\w-]+)="([^"]*)"', fr[j][1])) for fr in frames]
+        moves = ""
+        for key, _ in base:
+            values = [o[key] for o in others]
+            if len(set(values)) == 1:
+                continue
+            if not discrete:
+                values.append(values[0])
+            mode = ' calcMode="discrete"' if discrete else ""
+            moves += f'<animate attributeName="{key}" values="{";".join(values)}" dur="{dur}s"{mode} repeatCount="indefinite"/>'
+        out.append(f"<{tag}{raw}>{moves}</{tag}>" if moves else f"<{tag}{raw}/>")
+    return "".join(out)
+
+
+def ease(x):
+    x = min(1, max(0, x))
+    return x * x * (3 - 2 * x)
+
+
+def back(x):
+    """ease out with a small overshoot"""
+    x = min(1, max(0, x)) - 1
+    return 1 + 2.7 * x ** 3 + 1.7 * x ** 2
+
+
+def track_of(t, keys):
+    """keys: (time, value) pairs over one loop; eased between neighbours, wrapping round."""
+    keys = [(keys[-1][0] - 1, keys[-1][1])] + keys + [(keys[0][0] + 1, keys[0][1])]
+    for (a, va), (b, vb) in zip(keys, keys[1:]):
+        if a <= t <= b:
+            m = ease((t - a) / (b - a)) if b > a else 1
+            return tuple(p + (q - p) * m for p, q in zip(va, vb))
+    return keys[0][1]
+
+
 # ---------- the four stations, each built around a local origin ----------
+DRAWERS = {(1, 1): .86, (2, 0): .19, (0, 2): .52}   # when each one starts to open
+
+
+def pull(t, start):
+    d = (t - start) % 1
+    if d < .14:
+        return back(d / .14)
+    if d < .28:
+        return 1
+    if d < .36:
+        return 1 - ((d - .28) / .08) ** 2
+    return 0
+
+
 def cabinet(iso, x, y, k):
-    """Data: a card catalogue with one drawer pulled out."""
-    o = []
-    for lx, ly in ((0, 0), (2.7, 0), (0, 1.7), (2.7, 1.7)):
-        o.append(iso.box(x + lx * k, y + ly * k, 0, .3 * k, .3 * k, .5 * k, *DARK))
-    o.append(iso.box(x, y, .5 * k, 3 * k, 2 * k, 2.8 * k, *GOLD))
-    o.append(iso.box(x - .12 * k, y - .12 * k, 3.3 * k, 3.24 * k, 2.24 * k, .28 * k, *DARK))
+    """Data: a card catalogue whose drawers open and slam."""
     front = y + 2 * k
+
+    def cell(row, col):
+        u, z = x + (.18 + col * .93) * k, (.68 + row * .86) * k
+        return u, z, [(u, front, z), (u + .8 * k, front, z), (u + .8 * k, front, z + .7 * k), (u, front, z + .7 * k)]
+
+    body = []
+    for lx, ly in ((0, 0), (2.7, 0), (0, 1.7), (2.7, 1.7)):
+        body.append(iso.box(x + lx * k, y + ly * k, 0, .3 * k, .3 * k, .5 * k, *DARK))
+    body.append(iso.box(x, y, .5 * k, 3 * k, 2 * k, 2.8 * k, *GOLD))
+    body.append(iso.box(x - .12 * k, y - .12 * k, 3.3 * k, 3.24 * k, 2.24 * k, .28 * k, *DARK))
     for row in range(3):
         for col in range(3):
-            u, z = x + (.18 + col * .93) * k, (.68 + row * .86) * k
-            if (row, col) == (1, 1):
-                o.append(iso.poly([(u, front, z), (u + .8 * k, front, z), (u + .8 * k, front, z + .7 * k), (u, front, z + .7 * k)], INK))
+            u, z, face = cell(row, col)
+            if (row, col) in DRAWERS:
+                body.append(iso.poly(face, INK))
                 continue
-            o.append(iso.poly([(u, front, z), (u + .8 * k, front, z), (u + .8 * k, front, z + .7 * k), (u, front, z + .7 * k)], PAPER_HI, 1.2))
-            o.append(iso.line((u + .22 * k, front, z + .47 * k), (u + .58 * k, front, z + .47 * k), 2.4, RED))
-            o.append(iso.dot((u + .4 * k, front, z + .22 * k), 1.6 * k))
-    u, z = x + 1.11 * k, 1.54 * k
-    o.append(iso.box(u, front, z, .8 * k, 1.1 * k, .45 * k, *GOLD))
-    for i in range(5):
-        o.append(iso.box(u + .1 * k, front + (.12 + i * .18) * k, z + .45 * k, .6 * k, .06 * k, (.24 + .08 * (i % 2)) * k, *SEA))
-    o.append(iso.box(u - .02 * k, front + 1.1 * k, z - .05 * k, .84 * k, .12 * k, .72 * k, *GOLD))
-    o.append(iso.dot((u + .4 * k, front + 1.22 * k, z + .3 * k), 2.2 * k))
-    return "".join(o)
+            body.append(iso.poly(face, PAPER_HI, 1.2))
+            body.append(iso.line((u + .22 * k, front, z + .47 * k), (u + .58 * k, front, z + .47 * k), 2.4, RED))
+            body.append(iso.dot((u + .4 * k, front, z + .22 * k), 1.6 * k))
+
+    def drawers(t):
+        o = []
+        for row, col in sorted(DRAWERS):
+            u, z, _ = cell(row, col)
+            d = .02 + 1.08 * pull(t, DRAWERS[(row, col)])
+            o.append(iso.box(u, front, z + .1 * k, .8 * k, d * k, .35 * k, *GOLD))
+            for i in range(5):
+                at = max(0, d - 1.1 + .12 + i * .18)
+                tall = (.24 + .08 * (i % 2)) * min(1, max(0, (d - .95 + i * .18) * 3))
+                o.append(iso.box(u + .1 * k, front + at * k, z + .45 * k, .6 * k, .06 * k if tall else 0, tall * k, *SEA))
+            face_at = front + d * k
+            o.append(iso.box(u, face_at - .02 * k, z, .8 * k, .04 * k, .7 * k, GOLD[0], PAPER_HI, GOLD[2]))
+            o.append(iso.line((u + .22 * k, face_at + .02 * k, z + .47 * k), (u + .58 * k, face_at + .02 * k, z + .47 * k), 2.4, RED))
+            o.append(iso.dot((u + .4 * k, face_at + .02 * k, z + .22 * k), 1.6 * k))
+        return "".join(o)
+
+    inner = "".join(body) + morph(drawers, 60, 6)
+
+    # squash after every slam, and a slow lean
+    def squash(t):
+        total = 0
+        for start in DRAWERS.values():
+            since = (t - start - .36) % 1
+            total += .06 * math.exp(-since * 16) * math.sin(since * 62)
+        return total
+
+    n = 90
+    scales = ";".join(f"{1 + .7 * squash(i / n):.4f} {1 - squash(i / n):.4f}" for i in range(n + 1))
+    leans = ";".join(f"{1.8 * math.sin(math.tau * i / n):.2f}" for i in range(n + 1))
+    bx, by = iso.p(x + 1.5 * k, y + k, 0)
+    return (f'<g transform="translate({bx:.1f} {by:.1f})"><g><animateTransform attributeName="transform" type="scale" values="{scales}" dur="6s" repeatCount="indefinite"/>'
+            f'<g><animateTransform attributeName="transform" type="rotate" values="{leans}" dur="6s" repeatCount="indefinite"/>'
+            f'<g transform="translate({-bx:.1f} {-by:.1f})">{inner}</g></g></g></g>')
 
 
 def engine(iso, x, y, k):
-    """Core: a gear bench with meshed wheels and two levers."""
+    """Core: two meshed gears that never stop."""
     o = [iso.box(x, y, 0, 3.4 * k, 2.6 * k, .9 * k, *DARK),
          iso.box(x + .15 * k, y + .15 * k, .9 * k, 3.1 * k, 2.3 * k, .18 * k, *METAL)]
-    for cx, cy, r, c in ((1.1, .95, .82, BRICK), (2.3, 1.55, .66, SEA)):
+    for cx, cy, r, c, turn in ((1.1, .95, .82, BRICK, 1), (2.3, 1.55, .66, SEA, -1)):
         px, py = x + cx * k, y + cy * k
-        o.append(iso.disc(px, py, 1.08 * k, r * k, .34 * k, c[0], c[1], 10))
+
+        def wheel(t, px=px, py=py, r=r, c=c, turn=turn):
+            a = turn * t * math.tau / 10   # one tooth per loop, so it closes on itself
+            key = (px + .48 * r * k * math.cos(a * 1), py + .48 * r * k * math.sin(a * 1), 1.43 * k)
+            return (iso.disc(px, py, 1.08 * k, r * k, .34 * k, c[0], c[1], 10, a)
+                    + iso.dot(key, 2.6 * k, PAPER_HI))
+
+        o.append(morph(wheel, 20, 1.1, discrete=True))
         o.append(iso.disc(px, py, 1.42 * k, .2 * k, .34 * k, METAL[0], METAL[2]))
         o.append(iso.dot((px, py, 1.76 * k), 1.8 * k))
-    for i, lean in enumerate((-.35, .3)):
-        px = x + (2.55 + i * .42) * k
-        o.append(iso.line((px, y + .55 * k, 1.08 * k), (px + lean * k, y + .55 * k, 2.35 * k), 4 * k))
-        o.append(iso.dot((px + lean * k, y + .55 * k, 2.35 * k), 4.2 * k, RED))
-    for i in range(5):
-        o.append(iso.dot((x + (.45 + i * .6) * k, y + 2.6 * k, .45 * k), 2.6 * k, HUD if i == 1 else PAPER))
+
+    def controls(t):
+        out = []
+        for i, lean in enumerate((-.35, .3)):
+            px = x + (2.55 + i * .42) * k
+            tilt = lean * math.cos(math.tau * (t + i * .3))
+            tip = (px + tilt * k, y + .55 * k, 2.35 * k)
+            out.append(iso.line((px, y + .55 * k, 1.08 * k), tip, 4 * k))
+            out.append(iso.dot(tip, 4.2 * k, RED))
+        for i in range(5):
+            out.append(iso.dot((x + (.45 + i * .6) * k, y + 2.6 * k, .45 * k), 2.6 * k, HUD if i == int(t * 10) % 5 else PAPER))
+        return "".join(out)
+
+    o.append(morph(controls, 40, 4))
     return "".join(o)
+
+
+LAYOUTS = [   # side, hero, card, card as (u, z, width, height) on the screen face
+    ((.36, 1.76, .72, 1.55), (1.22, 2.5, 2.02, .81), (1.22, 1.76, .95, .6), (2.29, 1.76, .95, .6)),
+    ((.36, 1.76, .36, 1.55), (.86, 1.76, 1.5, 1.55), (2.5, 2.6, .74, .71), (2.5, 1.76, .74, .71)),
+    ((.36, 1.76, .72, 1.55), (1.22, 1.76, 2.02, .5), (1.22, 2.84, 2.02, .47), (1.22, 2.32, 2.02, .44)),
+]
+CLICKS = (.27, .6, .93)
 
 
 def screen(iso, x, y, k):
-    """Interface: a framed screen on two posts."""
-    o = [iso.box(x, y, 0, 3.6 * k, 1.4 * k, .3 * k, *DARK)]
+    """Interface: an app being used; a click rearranges it."""
+    base = [iso.box(x, y, 0, 3.6 * k, 1.4 * k, .3 * k, *DARK)]
     for px in (.45, 2.85):
-        o.append(iso.box(x + px * k, y + .55 * k, .3 * k, .3 * k, .3 * k, 1.1 * k, *METAL))
-    o.append(iso.box(x, y + .5 * k, 1.4 * k, 3.6 * k, .4 * k, 2.7 * k, *GOLD))
+        base.append(iso.box(x + px * k, y + .55 * k, .3 * k, .3 * k, .3 * k, 1.1 * k, *METAL))
     f = y + .9 * k
 
-    def pane(u, z, w, h, fill):
-        return iso.poly([(x + u * k, f, z * k), (x + (u + w) * k, f, z * k),
-                         (x + (u + w) * k, f, (z + h) * k), (x + u * k, f, (z + h) * k)], fill, 1.2)
+    def on(u, z):
+        return (x + u * k, f, z * k)
 
-    o += [pane(.22, 1.62, 3.16, 2.26, PAPER_HI), pane(.36, 3.45, 2.88, .3, INK),
-          pane(.36, 1.76, .72, 1.55, TEAL), pane(1.22, 2.5, 2.02, .81, RED),
-          pane(1.22, 1.76, .95, .6, TEAL_HI), pane(2.29, 1.76, .95, .6, TEAL_HI)]
+    def pane(u, z, w, h, fill, sw=1.2):
+        return iso.poly([on(u, z), on(u + w, z), on(u + w, z + h), on(u, z + h)], fill, sw)
+
+    panel = [iso.box(x, y + .5 * k, 1.4 * k, 3.6 * k, .4 * k, 2.7 * k, *GOLD),
+             pane(.22, 1.62, 3.16, 2.26, PAPER_HI), pane(.36, 3.45, 2.88, .3, INK)]
     for i in range(3):
-        o.append(iso.dot((x + (.55 + i * .2) * k, f, 3.6 * k), 1.6 * k, PAPER))
-    for i in range(4):
-        o.append(iso.line((x + .5 * k, f, (3.05 - i * .32) * k), (x + .94 * k, f, (3.05 - i * .32) * k), 2, PAPER))
+        panel.append(iso.dot(on(.55 + i * .2, 3.6), 1.6 * k, PAPER))
     for px, pz in ((.1, 1.5), (3.5, 1.5), (.1, 4.0), (3.5, 4.0)):
-        o.append(iso.dot((x + px * k, f, pz * k), 1.5 * k))
-    return "".join(o)
+        panel.append(iso.dot(on(px, pz), 1.5 * k))
+
+    def app(t):
+        boxes = []
+        for part in range(4):
+            keys = []
+            for i, click in enumerate(CLICKS):
+                keys += [((click + .02) % 1, LAYOUTS[i][part]), ((click + .14) % 1, LAYOUTS[(i + 1) % 3][part])]
+            boxes.append(track_of(t, sorted(keys)))
+        o = [pane(*b, fill) for b, fill in zip(boxes, (TEAL, RED, TEAL_HI, TEAL_HI))]
+        su, sz, sw_, sh = boxes[0]
+        pick = track_of(t, [(.1, (0,)), (.28, (1,)), (.45, (1,)), (.62, (2,)), (.8, (2,)), (.95, (0,))])[0]
+        o.append(pane(su + .05, sz + sh - .38 - pick * .32, sw_ - .1, .2, TEAL_LO, 0))
+        for i in range(4):
+            o.append(iso.line(on(su + .1, sz + sh - .28 - i * .32), on(su + sw_ - .1, sz + sh - .28 - i * .32), 2, PAPER))
+        hu, hz, hw, hh = boxes[1]
+        o.append(iso.line(on(hu + .14, hz + hh - .17), on(hu + hw * .62, hz + hh - .17), 3, PAPER_HI))
+        o.append(iso.line(on(hu + .14, hz + hh - .33), on(hu + hw * .42, hz + hh - .33), 2, PAPER))
+        cu, cz = track_of(t, [(.04, (2.0, 2.2)), (.25, (2.8, 2.05)), (.33, (2.8, 2.05)), (.57, (.7, 2.6)),
+                              (.66, (.7, 2.6)), (.9, (2.1, 2.9)), (.97, (2.1, 2.9))])
+        since = min((t - c) % 1 for c in CLICKS)
+        ring = since / .09 if since < .09 else 0
+        o.append(iso.poly([on(cu + .3 * ring * math.cos(math.tau * i / 12), cz + .3 * ring * math.sin(math.tau * i / 12)) for i in range(12)],
+                          "none", 3 * (1 - ring) if ring else 0))
+        arrow = ((0, 0), (0, -.46), (.11, -.35), (.2, -.52), (.29, -.47), (.2, -.31), (.34, -.3))
+        o.append(iso.poly([on(cu + a, cz + b) for a, b in arrow], "#FFFFFF", 1.8))
+        return "".join(o)
+
+    floating = ";".join(f"0 {3 - 3 * math.cos(math.tau * i / 24):.2f}" for i in range(25))
+    return ("".join(base)
+            + f'<g><animateTransform attributeName="transform" type="translate" values="{floating}" dur="4.5s" repeatCount="indefinite"/>'
+            + "".join(panel) + morph(app, 90, 9) + "</g>")
 
 
-def mast(iso, x, y, k, still=False):
-    """Reach: a signal mast with a pennant."""
+def mast(iso, x, y, k):
+    """Reach: a signal mast with a flag in the wind."""
     o = [iso.box(x, y, 0, 2 * k, 2 * k, .35 * k, *DARK),
          iso.box(x + .4 * k, y + .4 * k, .35 * k, 1.2 * k, 1.2 * k, .35 * k, *METAL)]
     cx, cy = x + k, y + k
-    o.append(iso.box(cx - .13 * k, cy - .13 * k, .7 * k, .26 * k, .26 * k, 4.6 * k, *GOLD))
-    for z, half in ((3.6, 1.15), (4.3, .85)):
+    o.append(iso.box(cx - .13 * k, cy - .13 * k, .7 * k, .26 * k, .26 * k, 5.1 * k, *GOLD))
+    for z, half in ((3.3, 1.15), (4.0, .85)):
         o.append(iso.box(cx - half * k, cy - .07 * k, z * k, 2 * half * k, .14 * k, .14 * k, *DARK))
         for s in (-1, 1):
             o.append(iso.disc(cx + s * (half - .12) * k, cy, (z + .14) * k, .11 * k, .25 * k, TEAL_HI, TEAL))
     for sx, sy in ((0, 2), (2, 0), (2, 2)):
-        o.append(iso.line((cx, cy, 3.6 * k), (x + sx * k, y + sy * k, .35 * k), 1))
-    px, py = iso.p(cx, cy, 5.95 * k)
+        o.append(iso.line((cx, cy, 3.3 * k), (x + sx * k, y + sy * k, .35 * k), 1))
+    px, py = iso.p(cx, cy, 6.55 * k)
     u = iso.s * k
-    a = f"M{px:.1f} {py:.1f} q{.8 * u:.1f} {-.15 * u:.1f} {1.9 * u:.1f} {.42 * u:.1f} q{-1 * u:.1f} {.05 * u:.1f} {-1.9 * u:.1f} {.58 * u:.1f} z"
-    b = f"M{px:.1f} {py:.1f} q{.8 * u:.1f} {.22 * u:.1f} {1.9 * u:.1f} {.22 * u:.1f} q{-1 * u:.1f} {.32 * u:.1f} {-1.9 * u:.1f} {.78 * u:.1f} z"
-    wave = "" if still else f'<animate attributeName="d" values="{a};{b};{a}" dur="2.6s" repeatCount="indefinite"/>'
-    o.append(iso.line((cx, cy, 5.3 * k), (cx, cy, 6 * k), 3))
-    o.append(f'<path d="{a}" fill="{RED}" stroke="{INK}" stroke-width="1.6" stroke-linejoin="round">{wave}</path>')
-    o.append(iso.dot((cx, cy, 6 * k), 3 * k, STEEL))
+
+    def cloth(t, parts=12):
+        gust = 1 + .3 * math.sin(math.tau * t) + .12 * math.sin(math.tau * 2 * t)
+        top, bottom, slope = [], [], []
+        for i in range(parts + 1):
+            q = i / parts
+            phase = math.tau * (1.35 * q - 3 * t)
+            lift = .42 * u * q ** .9 * gust * math.sin(phase)
+            sag = .55 * u * q * q * (1.45 - gust * .7)
+            xx = px + 3.8 * u * q * (1 - .05 * abs(math.sin(phase)) * q)
+            top.append((xx, py + lift + sag))
+            bottom.append((xx, py + lift + sag + 1.6 * u * (1 - .72 * q)))
+            slope.append(math.cos(phase))
+        pts = lambda ps: " ".join(f"{a:.1f},{b:.1f}" for a, b in ps)
+        out = []
+        for i in range(parts):
+            shade = (slope[i] + slope[i + 1]) / 2
+            fill = "#D0533A" if shade > .35 else RED_LO if shade < -.35 else RED
+            quad = [top[i], top[i + 1], bottom[i + 1], bottom[i]]
+            out.append(f'<polygon points="{pts(quad)}" fill="{fill}" stroke="{fill}" stroke-width=".8"/>')
+        out.append(f'<polygon points="{pts(top + bottom[::-1])}" fill="none" stroke="{INK}" stroke-width="1.8" stroke-linejoin="round"/>')
+        return "".join(out)
+
+    o.append(morph(cloth, 36, 3))
+    for i, (dx, dy, dur) in enumerate(((1, -.6, 1.6), (1.6, 2.2, 2.1), (-3.4, 1.1, 1.9))):
+        sx, sy = px + dx * u, py + dy * u
+        o.append(f'<path d="M{sx:.1f} {sy:.1f} q{.7 * u:.1f} {-.32 * u:.1f} {1.4 * u:.1f} 0 t{1.4 * u:.1f} 0" fill="none" stroke="{TEAL_LO}" '
+                 f'stroke-width="2.4" stroke-linecap="round" pathLength="100" stroke-dasharray="34 166" stroke-dashoffset="-20">'
+                 f'<animate attributeName="stroke-dashoffset" from="34" to="-166" dur="{dur}s" repeatCount="indefinite"/></path>')
+    o.append(iso.line((cx, cy, 5.7 * k), (cx, cy, 6.65 * k), 3))
+    o.append(iso.dot((cx, cy, 6.65 * k), 3 * k, STEEL))
     return "".join(o)
 
 
@@ -285,6 +453,7 @@ def cover():
     d = path_of([T(*p) for p in pts])
     c.add(f'<path d="{d}" fill="none" stroke="{INK}" stroke-width="13" stroke-linecap="round"/>',
           f'<path d="{d}" fill="none" stroke="{PAPER_HI}" stroke-width="6" stroke-linecap="round"/>')
+    c.park = T(*pts[0])
     c.add(ball(c, 25, path=d, dur=9))
     c.text(64, 196, "RAFAEL", "display", 112, INK, maxw=520)
     c.text(64, 310, "VILLA", "display", 112, RED, maxw=520)
@@ -295,7 +464,7 @@ def cover():
     c.save("cover.svg", "Rafael Villa, full-stack developer and co-founder at BajaSource. Nothing ships in a straight line.")
 
 
-def route(still=False):
+def route():
     c = Card(900)
     c.text(64, 112, "The route", "display", 62)
     c.text(1136, 108, "Four stages, one road", "body", 34, anchor="end")
@@ -324,7 +493,7 @@ def route(still=False):
     c.add(f'<path d="{d}" fill="none" stroke="{INK}" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>',
           f'<path d="{d}" fill="none" stroke="{TEAL}" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>',
           f'<path d="{d}" fill="none" stroke="{PAPER_HI}" stroke-width="2.5" stroke-dasharray="4 11"/>')
-    spots = [(mid, mid), polar(.55, r0 + grow * .55 + 3.6), polar(3.3, r0 + grow * 3.3 + 3.6), polar(4.5, r0 + grow * 4.5 + 3.8)]
+    spots = [(mid, mid), polar(.55, r0 + grow * .55 + 3.6), polar(3.3, r0 + grow * 3.3 + 3.6), polar(4.75, r0 + grow * 4.75 + 3.8)]
     boxes = [(3, 2.2, 1.35), (3.4, 2.6, 1.3), (3.6, 1.4, 1.3), (2, 2, 1.15)]
     placed = []
     for n, ((x, y), (w, depth, k)) in enumerate(zip(spots, boxes)):
@@ -332,7 +501,7 @@ def route(still=False):
         placed.append((x + y, n, sx, sy, k, w, depth))
     for _, n, sx, sy, k, *_ in sorted(placed):
         fn = STATIONS[n]
-        c.add(fn(iso, sx, sy, k, still) if fn is mast else fn(iso, sx, sy, k))
+        c.add(fn(iso, sx, sy, k))
     for _, n, sx, sy, k, w, depth in placed:
         px, py = iso.p(sx + w * k, sy + depth * k, 0)
         px -= (w - depth) * k * .43 * iso.s
@@ -340,8 +509,9 @@ def route(still=False):
         wide = c.width(name, "bold", 32) + 30
         c.add(f'<rect x="{px - wide / 2:.1f}" y="{py + 6:.1f}" width="{wide:.1f}" height="46" fill="{INK}"/>')
         c.text(px, py + 40, name, "bold", 32, PAPER_HI, anchor="middle")
-    c.add(ball(c, 17, at=track[-1]) if still else ball(c, 17, path=d, dur=13))
-    c.save("route-still.svg" if still else "route.svg",
+    c.park = track[-1]
+    c.add(ball(c, 17, path=d, dur=13))
+    c.save("route.svg",
            "A survey table with a spiral road. A steel ball rolls past four stations: data, core, interface and reach.")
 
 
@@ -364,7 +534,7 @@ STAGES = [
 ]
 
 
-def stage(n, still=False):
+def stage(n):
     name, lines, gear, colour, draw, k = STAGES[n]
     c = Card(320)
     c.add(f'<rect x="25" y="25" width="150" height="270" fill="{colour[1]}" stroke="{INK}" stroke-width="3"/>')
@@ -380,9 +550,9 @@ def stage(n, still=False):
         c.add(f'<path d="M560 58 H806 L826 78 V112 H560 Z" fill="{HUD}" stroke="{INK}" stroke-width="3"/>')
         c.text(576, 96, "SYS // ONLINE", "bold", 28)
     iso = Iso(0, 0, 44)
-    art = draw(iso, 0, 0, k, still) if draw is mast else draw(iso, 0, 0, k)
+    art = draw(iso, 0, 0, k)
     c.add(centred(art, 1030, 160, 270, 244))
-    c.save(f"stage-{n + 1}{'-still' if still else ''}.svg", f"Stage {n + 1}, {name}. {' '.join(lines)} {gear}".strip())
+    c.save(f"stage-{n + 1}.svg", f"Stage {n + 1}, {name}. {' '.join(lines)} {gear}".strip())
 
 
 def finish():
@@ -427,21 +597,15 @@ def main():
     OUT.mkdir(exist_ok=True)
     cover()
     route()
-    route(still=True)
     for i in range(4):
         stage(i)
-    stage(3, still=True)
     finish()
-    # the cover moves too: its still copy has the ball parked
-    s = (OUT / "cover.svg").read_text()
-    s = re.sub(r"<animate(Motion|Transform)[^>]*/>", "", s)
-    (OUT / "cover-still.svg").write_text(s)
 
     parts = [film("cover", "Rafael Villa, full-stack developer and co-founder at BajaSource. Nothing ships in a straight line."),
              film("route", "A golden spiral road with four stations: data, core, interface and reach.")]
     for i, (name, lines, gear, *_) in enumerate(STAGES):
         alt = f"Stage {i + 1}, {name}. {' '.join(lines)} {gear}".strip()
-        parts.append(film(f"stage-{i + 1}", alt) if i == 3 else img(f"stage-{i + 1}", alt))
+        parts.append(film(f"stage-{i + 1}", alt))
     parts.append(img("finish", "Finish line. Most of the work is walled off. bajasource.com", "https://bajasource.com"))
     (ROOT / "README.md").write_text("<!-- Written by source/build.py -->\n\n<p>\n" + "".join(parts) + "\n</p>\n")
 
